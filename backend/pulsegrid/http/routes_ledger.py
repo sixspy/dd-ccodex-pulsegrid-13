@@ -18,7 +18,13 @@ def telemetry(
     principal: Principal = Depends(get_principal),
 ) -> dict:
     del principal
-    return {"rows": request.app.state.store.list_telemetry(limit=limit, bay=bay.strip())}
+    rows = request.app.state.store.list_telemetry(limit=limit, bay=bay.strip())
+    # PG-JRN-13 乙口径读侧闸门：缺字段的半写残行、未结半写批次的行
+    # 一律不得作为完整正式行点亮遥测册。
+    journal = getattr(request.app.state, "journal", None)
+    if journal is not None:
+        rows = journal.filter_formal_rows(rows)
+    return {"rows": rows}
 
 
 @router.get("/quarantine")

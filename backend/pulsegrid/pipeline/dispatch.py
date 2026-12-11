@@ -11,6 +11,7 @@ from pulsegrid.link.seq_window import PeerSlot
 from pulsegrid.pipeline.hexbody import FrameSlice, HexSyntax, ca_hint, parse_hex, split_apdu
 from pulsegrid.pipeline.reasons import explain
 from pulsegrid.pipeline.verdict import FrameVerdict
+from pulsegrid.journal.journal_guard import POLICY as JOURNAL_POLICY
 from pulsegrid.store.sqlite_store import SqliteStore
 from pulsegrid.yard.catalog import Point, YardBook, kind_accepts
 
@@ -43,37 +44,39 @@ class Dispatcher:
         return {"frames": [item.to_dict() for item in verdicts]}
 
     def ingest(self, *, badge: str, batch_no: str, hex_body: str, note: str) -> dict:
-        slices = self._slices(hex_body)
         with self.store.transaction():
-            slots = self._load_slots()
-            verdicts = self._walk(slices, slots, badge, note)
+            verdicts, detail_rows, baselines, slots = self.prepare_batch(hex_body, note, badge)
             inbox_id = self.store.insert_inbox(batch_no, hex_body.strip(), note, len(verdicts), badge)
+            # 册脊与测点明细基线和正式行同事务落盘：正常路径要么全成、要么全回滚，
+            # 从写路径上杜绝“册脊在、明细半”的半写正式行。
+            spine_id = self.store.insert_journal_spine(
+                {
+                    "batch_no": batch_no,
+                    "inbox_id": inbox_id,
+                    "fault_code": "",
+                    "policy": JOURNAL_POLICY,
+                    "origin": "INGEST",
+                    "expected_frames": len(verdicts),
+                    "expected_details": len(detail_rows),
+                    "written_details": len(detail_rows),
+                    "status": "INTACT",
+                    "note": note[:200],
+                }
+            )
+            for baseline in baselines:
+                baseline["spine_id"] = spine_id
+                baseline["batch_no"] = batch_no
+            self.store.insert_journal_baselines(baselines)
+
             ledger_rows = 0
+            for row in detail_rows:
+                row["inbox_id"] = inbox_id
+                row["batch_no"] = batch_no
+                self.store.insert_telemetry(row)
+                ledger_rows += 1
             quarantine_rows = 0
             for item in verdicts:
-                if item.disposition == "ledger":
-                    for obj in item.objects:
-                        self.store.insert_telemetry(
-                            {
-                                "inbox_id": inbox_id,
-                                "batch_no": batch_no,
-                                "frame_index": item.index,
-                                "type_id": item.type_id,
-                                "type_name": item.type_name,
-                                "cot": item.cot,
-                                "cot_name": item.cot_name,
-                                "common_addr": item.common_addr,
-                                "ioa": obj["ioa"],
-                                "value_text": obj["value_text"],
-                                "quality": obj["quality"],
-                                "time_tag": obj["time_tag"],
-                                "ns": item.ns if item.ns is not None else 0,
-                                "nr": item.nr if item.nr is not None else 0,
-                                "bay_code": obj.get("bay_code") or item.bay_code,
-                            }
-                        )
-                        ledger_rows += 1
-                elif item.disposition == "quarantine":
+                if item.disposition == "quarantine":
                     self.store.insert_quarantine(
                         {
                             "inbox_id": inbox_id,
@@ -97,8 +100,75 @@ class Dispatcher:
             "frame_count": len(verdicts),
             "ledger_rows": ledger_rows,
             "quarantine_rows": quarantine_rows,
+            "journal": {
+                "spine_id": spine_id,
+                "status": "INTACT",
+                "policy": JOURNAL_POLICY,
+                "expected_details": len(detail_rows),
+            },
             "frames": [item.to_dict() for item in verdicts],
         }
+
+    def prepare_batch(
+        self, hex_body: str, note: str, badge: str = ""
+    ) -> tuple[list[FrameVerdict], list[dict], list[dict], dict[int, PeerSlot]]:
+        """切帧 → 裁决 → 测点成型，产出可落库的正式明细行、册脊基线与链路槽。
+
+        纯规划：不写库；返回的 slots 是已推进序列号的内存对象，由调用方决定是否持久化。
+        """
+        slices = self._slices(hex_body)
+        slots = self._load_slots()
+        verdicts = self._walk(slices, slots, badge, note)
+        detail_rows: list[dict] = []
+        baselines: list[dict] = []
+        for item in verdicts:
+            if item.disposition != "ledger":
+                continue
+            for obj in item.objects:
+                detail_rows.append(
+                    {
+                        "frame_index": item.index,
+                        "type_id": item.type_id,
+                        "type_name": item.type_name,
+                        "cot": item.cot,
+                        "cot_name": item.cot_name,
+                        "common_addr": item.common_addr,
+                        "ioa": obj["ioa"],
+                        "value_text": obj["value_text"],
+                        "quality": obj["quality"],
+                        "time_tag": obj["time_tag"],
+                        "ns": item.ns if item.ns is not None else 0,
+                        "nr": item.nr if item.nr is not None else 0,
+                        "bay_code": obj.get("bay_code") or item.bay_code,
+                    }
+                )
+                point = (
+                    self.yard.point_at(int(item.common_addr or 0), int(obj["ioa"]))
+                    if item.common_addr is not None
+                    else None
+                )
+                baselines.append(
+                    {
+                        "frame_index": item.index,
+                        "type_id": item.type_id,
+                        "type_name": item.type_name,
+                        "cot": item.cot or 0,
+                        "cot_name": item.cot_name,
+                        "common_addr": int(item.common_addr or 0),
+                        "ioa": int(obj["ioa"]),
+                        "bay_code": obj.get("bay_code") or item.bay_code,
+                        "point_name": point.name if point is not None else "",
+                        "value_text": obj["value_text"],
+                        "quality": obj["quality"],
+                        "time_tag": obj["time_tag"],
+                    }
+                )
+        return verdicts, detail_rows, baselines, slots
+
+    def plan_journal(self, hex_body: str, note: str = "") -> tuple[list[FrameVerdict], list[dict], list[dict]]:
+        """对账补建册脊时使用：只规划基线，不推进/持久化链路计数。"""
+        verdicts, detail_rows, baselines, _slots = self.prepare_batch(hex_body, note, badge="")
+        return verdicts, detail_rows, baselines
 
     def _slices(self, hex_body: str) -> list[FrameSlice]:
         buf = parse_hex(hex_body)

@@ -1,4 +1,5 @@
-"""空桩：远动日志半写。不写遥测册，调度台也不挂这条。"""
+"""空桩：远动日志半写。切口的真实武装与乙口径收口在
+pulsegrid.journal.journal_guard（故障码 PG-JRN-13，路由 /api/journal/pg-jrn-13）。"""
 
 from __future__ import annotations
 
